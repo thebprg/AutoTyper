@@ -8,14 +8,19 @@ from typing import Optional
 import pyautogui
 
 
-STATE_FILE = "/tmp/typer_state.json"
+from pathlib import Path
+
+# Use per-user Application Support so the packaged app can persist state
+APP_SUPPORT = Path.home() / "Library" / "Application Support" / "AutoTyper"
+APP_SUPPORT.mkdir(parents=True, exist_ok=True)
+STATE_FILE = str(APP_SUPPORT / "typer_state.json")
 
 
 class TypingState:
     def __init__(self):
         self.lock = threading.Lock()
         self.status = "idle"  # idle | running | paused | terminated
-        self.mode = "fast"  # fast | slow
+        self.mode = "slow"  # fast | slow
         self.position = 0  # current index in text
         self.total = 0
         self.updated_at = time.time()
@@ -27,6 +32,8 @@ class TypingState:
             "mode": self.mode,
             "position": self.position,
             "total": self.total,
+            "text": getattr(self, '_text_preview', '')[:100000],
+            "start_delay": getattr(self, '_start_delay', 0),
             "updated_at": self.updated_at,
             "message": self.message,
         }
@@ -91,12 +98,23 @@ class AutoTyper:
     def is_active(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
-    def start(self, text: str, mode: str) -> bool:
+    def start(self, text: str, mode: str, start_delay: int = 0) -> bool:
         if self.is_active():
             return False
         # Normalize line endings to avoid typing both \r and \n (which creates blank lines)
         self.text = text.replace("\r\n", "\n").replace("\r", "\n")
-        self.state.mode = mode if mode in ("fast", "slow") else "fast"
+        self.state.mode = mode if mode in ("fast", "slow") else "slow"
+        # store a copy of the text in the state (preview) so the web UI can show it
+        # keep a bounded size to avoid writing huge files
+        self.state._text_preview = self.text
+        # store start delay in seconds (bounded)
+        try:
+            sd = int(start_delay)
+        except Exception:
+            sd = 0
+        sd = max(0, min(30, sd))
+        self.state._start_delay = sd
+        self._start_delay = sd
         self.state.position = 0
         self.state.total = len(self.text)
         self.state.status = "running"
@@ -134,8 +152,17 @@ class AutoTyper:
     # -------- Worker --------
     def _run(self) -> None:
         i = self.state.position
-        mode = self.state.mode
+        # initial start delay (allow stop during countdown)
+        start_delay = getattr(self, '_start_delay', 0)
+        if start_delay:
+            waited = 0.0
+            interval = 0.1
+            while waited < start_delay and not self.stop_event.is_set():
+                time.sleep(interval)
+                waited += interval
         while i < len(self.text) and not self.stop_event.is_set():
+            # read the current mode from state so UI can change speed live
+            mode = self.state.mode
             if self.pause_event.is_set():
                 time.sleep(0.1)
                 continue
@@ -150,7 +177,8 @@ class AutoTyper:
 
                 pyautogui.press("space")
                 pyautogui.hotkey("command", "backspace")
-                time.sleep(random.uniform(0.13, 0.3) if mode == "slow" else random.uniform(0.1, 0.25))
+                time.sleep(random.uniform(0.13, 0.3) if mode ==
+                           "slow" else random.uniform(0.1, 0.25))
 
                 time.sleep(self._human_delay("\n", mode))
 
@@ -167,9 +195,11 @@ class AutoTyper:
                 mistake = self._maybe_mistake(char, mode)
                 if mistake:
                     pyautogui.typewrite(mistake)
-                    time.sleep(random.uniform(0.08, 0.15) if mode == "slow" else random.uniform(0.05, 0.1))
+                    time.sleep(random.uniform(0.08, 0.15) if mode ==
+                               "slow" else random.uniform(0.05, 0.1))
                     pyautogui.press("backspace")
-                    time.sleep(random.uniform(0.27, 0.45) if mode == "slow" else random.uniform(0.2, 0.35))
+                    time.sleep(random.uniform(0.27, 0.45) if mode ==
+                               "slow" else random.uniform(0.2, 0.35))
 
                 pyautogui.typewrite(char)
                 time.sleep(self._human_delay(char, mode))
@@ -195,5 +225,3 @@ class AutoTyper:
 
 # Singleton instance used by Flask app
 autotyper = AutoTyper()
-
-
